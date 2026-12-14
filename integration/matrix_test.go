@@ -137,6 +137,10 @@ func TestKTLSMatrix(t *testing.T) {
 				MinVersion:         tls.VersionTLS12,
 				MaxVersion:         tc.maxVersion,
 				CipherSuites:       tc.cipherSuites,
+				// A session cache makes the client offer psk_dhe_ke. Without
+				// one the server sends no TLS 1.3 ticket, and the connection
+				// stays in userspace.
+				ClientSessionCache: tls.NewLRUClientSessionCache(1),
 			}
 
 			tr := &http.Transport{
