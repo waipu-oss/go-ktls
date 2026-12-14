@@ -143,6 +143,42 @@ func TestKernelCloseNotifyMapsToEOF(t *testing.T) {
 	assert.Zero(t, n)
 }
 
+// TestKernelReadStopsAfterClosure checks that nothing the peer sends after a
+// close_notify or a fatal alert reaches the caller. The kernel keeps decrypting
+// the records that follow, so the conn itself must keep the first result.
+func TestKernelReadStopsAfterClosure(t *testing.T) {
+	requireKernelTLS(t)
+
+	for _, tc := range []struct {
+		name    string
+		alert   []byte
+		wantEOF bool
+	}{
+		{"close_notify", []byte{1, alertCloseNotify}, true},
+		{"fatal-alert", []byte{2, 40}, false}, // handshake_failure
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newKeyUpdateConn(t)
+
+			_, err := k.raw.Write(k.tx.seal(recordTypeAlert, tc.alert))
+			require.NoError(t, err)
+			_, err = k.raw.Write(k.tx.seal(recordTypeApplicationData, []byte("late")))
+			require.NoError(t, err)
+
+			buf := make([]byte, 16)
+			_, first := k.sc.Read(buf)
+			require.Error(t, first)
+			if tc.wantEOF {
+				require.ErrorIs(t, first, io.EOF)
+			}
+
+			n, again := k.sc.Read(buf)
+			assert.Zero(t, n, "data after the alert must not be read")
+			assert.Equal(t, first, again)
+		})
+	}
+}
+
 func TestKernelPeerKeyUpdate(t *testing.T) {
 	requireKernelTLS(t)
 
