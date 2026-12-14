@@ -1,6 +1,7 @@
 package ktls
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -94,9 +95,14 @@ func offload(raw net.Conn, state tls.ConnectionState, keys offloadKeys) (net.Con
 	// for trusted peers, because a client that pads its records makes the
 	// kernel decrypt each of them twice.
 
-	// keys.rxSecret/txSecret are uniquely owned (hex-decoded fresh in the key
-	// log sniffer), so no defensive copy is needed.
-	return &conn{Conn: raw, rc: rc, state: state, rxSecret: keys.rxSecret, txSecret: keys.txSecret}, nil
+	c := &conn{Conn: raw, rc: rc, state: state}
+	if keyUpdateSupported {
+		// The rekey flow derives the next secrets from these. The caller wipes
+		// its own copies after the offload.
+		c.rxSecret, c.txSecret = bytes.Clone(keys.rxSecret), bytes.Clone(keys.txSecret)
+	}
+
+	return c, nil
 }
 
 // controlFD runs fn on the connection's file descriptor inside

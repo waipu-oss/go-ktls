@@ -56,7 +56,8 @@ type conn struct {
 	state tls.ConnectionState
 
 	// rxSecret/txSecret are the current TLS 1.3 application traffic secrets,
-	// advanced on key updates; nil for TLS 1.2 (no KeyUpdate). rxSecret is
+	// advanced on key updates; nil for TLS 1.2 (no KeyUpdate) and while
+	// keyUpdateSupported is false. rxSecret is
 	// guarded by the usual net.Conn contract of at most one concurrent Read;
 	// txSecret by wmu.
 	rxSecret []byte
@@ -142,7 +143,7 @@ func (c *conn) read(b []byte) (int, error) {
 		if err != nil {
 			// EKEYEXPIRED: the kernel paused RX after a peer KeyUpdate
 			// (kernel >= 6.14) until we provide the next RX key.
-			if c.rxSecret != nil && isEKEYEXPIRED(err) {
+			if c.state.Version == tls.VersionTLS13 && isEKEYEXPIRED(err) {
 				if !keyUpdateSupported {
 					return 0, errKeyUpdateDisabled
 				}

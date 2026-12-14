@@ -50,6 +50,15 @@ type offloadKeys struct {
 	txSecret, rxSecret []byte
 }
 
+// wipe zeroes the key material. setupConn calls it when the kernel holds the
+// keys, or when the connection falls back.
+func (k *offloadKeys) wipe() {
+	clear(k.tx)
+	clear(k.rx)
+	clear(k.txSecret)
+	clear(k.rxSecret)
+}
+
 // Conn is implemented by connections returned from Accept when kTLS offload
 // is active. Fallback connections are plain *tls.Conn instead. net/http
 // populates Request.TLS through the ConnectionState method; NetConn mirrors
@@ -346,12 +355,14 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 	cfg := l.cfg.Clone()
 	cfg.KeyLogWriter = sniffer
+	defer sniffer.wipe()
 
 	// Resumed TLS 1.2 logs no CLIENT_RANDOM: WrapSession stashes the master in the
 	// ticket's Extra field, UnwrapSession reads it back. recoveredMaster is
 	// written in UnwrapSession and read by WrapSession and prepareKeys, all on
 	// this goroutine, so no locking.
 	var recoveredMaster []byte
+	defer func() { clear(recoveredMaster); recoveredMaster = nil }()
 	if l.manageTickets {
 		cfg.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
 			// The key log wins: it is only written on a full handshake, where a
@@ -403,6 +414,7 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 		txSeq     uint64
 		keys      offloadKeys
 	)
+	defer keys.wipe() // pointer receiver: wipes the keys assigned below
 
 	if reason == "" {
 		var err error
@@ -601,9 +613,11 @@ func (l *Listener) prepareKeys(state tls.ConnectionState, framed *framedConn, sn
 		}
 
 		keyBlock, err := tls12KeyBlock(masterSecret, clientRandom, serverRandom, params)
+		clear(masterSecret) // UnwrapSession and WrapSession are done with it
 		if err != nil {
 			return offloadKeys{}, 0, err
 		}
+		defer clear(keyBlock)
 
 		// Confirm the derived server-write key against the real server
 		// Finished before the irreversible offload: if it does not decrypt at
