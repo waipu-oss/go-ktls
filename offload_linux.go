@@ -19,7 +19,6 @@ const (
 	tlsTX            = 1 // TLS_TX
 	tlsRX            = 2 // TLS_RX
 	tlsTXZerocopyRO  = 3 // TLS_TX_ZEROCOPY_RO (kernel >= 5.19)
-	tlsRXExpectNoPad = 4 // TLS_RX_EXPECT_NO_PAD
 	tlsSetRecordType = 1 // TLS_SET_RECORD_TYPE
 	tlsGetRecordType = 2 // TLS_GET_RECORD_TYPE
 )
@@ -91,9 +90,9 @@ func offload(raw net.Conn, state tls.ConnectionState, keys offloadKeys) (net.Con
 		return nil, fmt.Errorf("%w: TLS_RX: %w", errConnUnusable, err)
 	}
 
-	if state.Version == tls.VersionTLS13 {
-		enableRXNoPad(rc)
-	}
+	// TLS_RX_EXPECT_NO_PAD stays off: the kernel documents it as safe only
+	// for trusted peers, because a client that pads its records makes the
+	// kernel decrypt each of them twice.
 
 	// keys.rxSecret/txSecret are uniquely owned (hex-decoded fresh in the key
 	// log sniffer), so no defensive copy is needed.
@@ -139,25 +138,11 @@ func enableTXZerocopy(rc syscall.RawConn) {
 	})
 }
 
-// enableRXNoPad declares that we do not expect padded TLS 1.3 records
-// (TLS_RX_EXPECT_NO_PAD), letting the kernel decrypt records directly into
-// the user buffer instead of staging them in a kernel buffer first. Real
-// clients (crypto/tls, browsers, players) do not pad; if one ever does, the
-// kernel transparently retries without zero-copy (counted in
-// TlsRxNoPadViolation/TlsDecryptRetry), so correctness is unaffected.
-// TLS 1.3 only: the kernel rejects it for other versions. Best-effort.
-func enableRXNoPad(rc syscall.RawConn) {
-	_ = controlFD(rc, func(fd int) error {
-		return unix.SetsockoptInt(fd, unix.SOL_TLS, tlsRXExpectNoPad, 1)
-	})
-}
-
 // updateKey re-arms one direction of the kernel TLS state with the next
 // traffic secret after a KeyUpdate (supported on the kernel >= 6.14
 // baseline). direction is tlsRX (peer-initiated KeyUpdate) or tlsTX (our
 // reciprocal KeyUpdate; must be called after the announcing record went out,
-// see sendKeyUpdate). TLS_RX_EXPECT_NO_PAD survives the key switch (it is
-// socket state (ctx->rx_no_pad), not key state) so it is not re-armed here.
+// see sendKeyUpdate).
 func updateKey(rc syscall.RawConn, direction int, secret []byte, cipherSuiteID uint16) error {
 	info, err := buildCryptoInfo(secret, cipherSuiteID, 0) // rec_seq restarts at 0 after a key update
 	if err != nil {

@@ -72,8 +72,8 @@
 //
 // Requirements: Linux with the tls module loaded (modprobe tls). This package
 // targets kernel >= 6.14, which covers every feature it uses (TLS
-// 1.2/1.3 TX+RX, MSG_SPLICE_PAGES sendfile, TLS_TX_ZEROCOPY_RO,
-// TLS_RX_EXPECT_NO_PAD, and key updates), so there is no version-gated
+// 1.2/1.3 TX+RX, MSG_SPLICE_PAGES sendfile, TLS_TX_ZEROCOPY_RO and key
+// updates), so there is no version-gated
 // fallback within the offload path. On other platforms (and if the tls
 // module is absent) every connection transparently falls back to userspace
 // TLS.
