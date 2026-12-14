@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -386,6 +387,7 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 	tlsConn := tls.Server(framed, cfg)
 	if err := tlsConn.Handshake(); err != nil {
+		err = answerPlainHTTP(raw, err)
 		l.observe(ReasonHandshakeError, raw.RemoteAddr(), tls.ConnectionState{}, err)
 
 		return nil, err
@@ -442,6 +444,34 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 		return tlsConn, nil
 	}
+}
+
+// errPlainHTTP replaces the handshake error of a client that sent plain HTTP.
+// The text is the reason net/http logs for the same case, so log parsers that
+// match it keep working.
+var errPlainHTTP = errors.New("client sent an HTTP request to an HTTPS server")
+
+// answerPlainHTTP mirrors http.Server's TLS handshake path: a client that sent
+// plain HTTP to the TLS port gets a 400 response instead of a bare close.
+func answerPlainHTTP(raw net.Conn, err error) error {
+	var re tls.RecordHeaderError
+	if !errors.As(err, &re) || re.Conn == nil || !looksLikeHTTP(re.RecordHeader) {
+		return err
+	}
+
+	_, _ = io.WriteString(raw, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+
+	return errPlainHTTP
+}
+
+// looksLikeHTTP is net/http's tlsRecordHeaderLooksLikeHTTP.
+func looksLikeHTTP(hdr [5]byte) bool {
+	switch string(hdr[:]) {
+	case "GET /", "HEAD ", "POST ", "PUT /", "OPTIO":
+		return true
+	}
+
+	return false
 }
 
 // offloadDecision returns the empty string when the connection should be

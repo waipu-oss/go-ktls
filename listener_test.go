@@ -805,6 +805,41 @@ func TestTicketKeyRotationDropsExpired(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), l.ticketKeys[0].created, time.Minute, "newest key is first")
 }
 
+// TestPlainHTTPGets400 checks that a client speaking plain HTTP to the TLS port
+// gets net/http's 400 response, and that the observer sees net/http's reason.
+func TestPlainHTTPGets400(t *testing.T) {
+	errCh := make(chan error, 1)
+	l := newTestListener(t, &tls.Config{Certificates: []tls.Certificate{testCert(t)}},
+		WithObserver(func(reason string, _ net.Addr, _ tls.ConnectionState, err error) {
+			if reason == ReasonHandshakeError {
+				errCh <- err
+			}
+		}),
+	)
+
+	c, err := net.Dial("tcp", l.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+
+	// Only the 5 bytes that crypto/tls reads as a record header: unread request
+	// bytes would make the server's close send a RST, which can drop the
+	// response before this test reads it.
+	_, err = io.WriteString(c, "GET /")
+	require.NoError(t, err)
+
+	resp, err := io.ReadAll(c)
+	require.NoError(t, err)
+	assert.Equal(t, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n", string(resp))
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, errPlainHTTP)
+	case <-time.After(5 * time.Second):
+		t.Fatal("observer saw no handshake error")
+	}
+}
+
 func TestAcceptAfterClose(t *testing.T) {
 	cfg := &tls.Config{Certificates: []tls.Certificate{testCert(t)}}
 	l := newTestListener(t, cfg)
