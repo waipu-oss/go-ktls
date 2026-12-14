@@ -280,11 +280,13 @@ func (l *Listener) acceptLoop() {
 				return
 			}
 
-			// Serve keeps draining errc only while it retries (EMFILE/ENFILE);
-			// on anything else it returns, so we must stop too or the next send
-			// leaks this goroutine and ticketRotationLoop. EINTR/ECONNABORTED/
-			// EAGAIN never reach us: poll.FD.Accept retries them.
-			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			// Serve keeps draining errc only while it retries; on anything else
+			// it returns, so we must stop too or the next send leaks this
+			// goroutine and ticketRotationLoop. Use the check Serve uses, so the
+			// two cannot disagree: on an error that Serve retries (EMFILE, or a
+			// wrapped ETIMEDOUT from accept4) a closed listener made Serve
+			// return net.ErrClosed instead of retrying.
+			if ne, ok := err.(net.Error); ok && ne.Temporary() { //nolint:errorlint,staticcheck // same check as http.Server.Serve
 				continue
 			}
 

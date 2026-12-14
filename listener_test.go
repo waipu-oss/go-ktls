@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -835,28 +836,40 @@ func TestFatalAcceptErrorStopsListener(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
-// TestTransientAcceptErrorKeepsAccepting verifies fd-exhaustion errors are
-// forwarded to the caller (like a stock net.Listener, so net/http backs off and
-// retries) without stopping the accept loop, which keeps serving the next
-// Accept until a terminal error tears it down.
+// TestTransientAcceptErrorKeepsAccepting verifies that every error
+// http.Server.Serve retries is forwarded to the caller (like a stock
+// net.Listener, so net/http backs off and retries) without stopping the accept
+// loop, which keeps serving the next Accept until a terminal error tears it
+// down.
 func TestTransientAcceptErrorKeepsAccepting(t *testing.T) {
-	fatal := errors.New("permanent")
-	inner := &scriptedListener{
-		addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
-		errs: []error{syscall.EMFILE, fatal},
+	for _, tc := range []struct {
+		name      string
+		transient error
+	}{
+		{"emfile", syscall.EMFILE},
+		// The shape Linux delivers: net wraps the accept4 errno.
+		{"wrapped-etimedout", &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.ETIMEDOUT)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fatal := errors.New("permanent")
+			inner := &scriptedListener{
+				addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
+				errs: []error{tc.transient, fatal},
+			}
+
+			l := NewListener(inner, &tls.Config{Certificates: []tls.Certificate{testCert(t)}})
+			t.Cleanup(func() { _ = l.Close() })
+
+			_, err := l.Accept()
+			require.ErrorIs(t, err, tc.transient) // transient error surfaced, not swallowed
+
+			_, err = l.Accept()
+			require.ErrorIs(t, err, fatal) // loop kept going and surfaced the next error
+
+			_, err = l.Accept()
+			require.ErrorIs(t, err, net.ErrClosed) // terminal error tore the listener down
+		})
 	}
-
-	l := NewListener(inner, &tls.Config{Certificates: []tls.Certificate{testCert(t)}})
-	t.Cleanup(func() { _ = l.Close() })
-
-	_, err := l.Accept()
-	require.ErrorIs(t, err, syscall.EMFILE) // transient error surfaced, not swallowed
-
-	_, err = l.Accept()
-	require.ErrorIs(t, err, fatal) // loop kept going and surfaced the next error
-
-	_, err = l.Accept()
-	require.ErrorIs(t, err, net.ErrClosed) // terminal error tore the listener down
 }
 
 // --- helpers ---
