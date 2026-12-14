@@ -209,3 +209,28 @@ func TestFramerWriteCaptureReleased(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, f.wLast)
 }
+
+func TestFramerCountsRecordsAfterCCS(t *testing.T) {
+	// Client flight of a TLS 1.2 full handshake whose Finished is split over
+	// two records: everything after the ChangeCipherSpec counts.
+	data, _ := stream(
+		record(recordTypeHandshake, 70), // ClientKeyExchange
+		record(recordTypeChangeCipherSpec, 1),
+		record(recordTypeHandshake, 20),
+		record(recordTypeHandshake, 20),
+	)
+	f := &framedConn{Conn: &boundaryConn{t: t, data: data}}
+	readAll(t, f, 512)
+	assert.Equal(t, 2, f.rxAfterCCS)
+
+	w := &framedConn{Conn: nopConn{}}
+	for _, r := range [][]byte{
+		record(recordTypeHandshake, 60), // ServerHello
+		record(recordTypeChangeCipherSpec, 1),
+		record(recordTypeHandshake, 40), // Finished
+	} {
+		_, err := w.Write(r)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, w.wAfterCCS)
+}

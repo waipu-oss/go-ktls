@@ -393,6 +393,30 @@ func TestTLS12ResumptionOffloadable(t *testing.T) {
 		"third handshake in a resumption chain must still be offloadable, got %q", thirdDec.reason)
 }
 
+// TestTLS12OffloadNeedsOneRecordAfterCCS covers a TLS 1.2 Finished split over
+// several records (RFC 5246 allows it). The kernel would continue that side
+// at sequence 1 instead of 2, so such connections must stay in userspace.
+func TestTLS12OffloadNeedsOneRecordAfterCCS(t *testing.T) {
+	l := &Listener{cfg: &tls.Config{}}
+	state := tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+
+	for _, tc := range []struct {
+		name       string
+		rx, tx     int
+		wantReason string
+	}{
+		{"one-each", 1, 1, ""},
+		{"client-finished-split", 2, 1, ReasonFraming},
+		{"server-finished-split", 1, 2, ReasonFraming},
+		{"no-client-finished", 0, 1, ReasonFraming},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			framed := &framedConn{rxAfterCCS: tc.rx, wAfterCCS: tc.tx}
+			assert.Equal(t, tc.wantReason, l.offloadDecision(state, framed))
+		})
+	}
+}
+
 // TestCustomSessionHooksNotOverridden guards the gate that keeps us from
 // clobbering a caller-supplied ticket scheme: when the config already carries
 // WrapSession/UnwrapSession, NewListener must leave them in place and not take

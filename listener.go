@@ -492,8 +492,10 @@ func (l *Listener) offloadDecision(state tls.ConnectionState, framed *framedConn
 		// TLS 1.2 does not disguise record types: the client Finished is a
 		// handshake record, so no application-data record may have been
 		// consumed, and we must not have sent any (tickets go out in
-		// plaintext before the CipherSpec change).
-		if framed.rxApp != 0 || framed.wLast != nil {
+		// plaintext before the CipherSpec change). Each Finished must also be
+		// the only record of its side under the new keys, because both kernel
+		// sequences continue at 1.
+		if framed.rxApp != 0 || framed.wLast != nil || framed.rxAfterCCS != 1 || framed.wAfterCCS != 1 {
 			return ReasonFraming
 		}
 	}
