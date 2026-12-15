@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -391,6 +392,30 @@ func TestTLS12ResumptionOffloadable(t *testing.T) {
 		"a re-issued ticket must carry the master too, or the chain loses offload from here on")
 	assert.True(t, thirdDec.reason == "" || thirdDec.reason == ReasonKernel,
 		"third handshake in a resumption chain must still be offloadable, got %q", thirdDec.reason)
+}
+
+// TestTLS12OffloadNeedsOneRecordAfterCCS covers a TLS 1.2 Finished split over
+// several records (RFC 5246 allows it). The kernel would continue that side
+// at sequence 1 instead of 2, so such connections must stay in userspace.
+func TestTLS12OffloadNeedsOneRecordAfterCCS(t *testing.T) {
+	l := &Listener{cfg: &tls.Config{}}
+	state := tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+
+	for _, tc := range []struct {
+		name       string
+		rx, tx     int
+		wantReason string
+	}{
+		{"one-each", 1, 1, ""},
+		{"client-finished-split", 2, 1, ReasonFraming},
+		{"server-finished-split", 1, 2, ReasonFraming},
+		{"no-client-finished", 0, 1, ReasonFraming},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			framed := &framedConn{rxAfterCCS: tc.rx, wAfterCCS: tc.tx}
+			assert.Equal(t, tc.wantReason, l.offloadDecision(state, framed))
+		})
+	}
 }
 
 // TestCustomSessionHooksNotOverridden guards the gate that keeps us from
@@ -780,6 +805,41 @@ func TestTicketKeyRotationDropsExpired(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), l.ticketKeys[0].created, time.Minute, "newest key is first")
 }
 
+// TestPlainHTTPGets400 checks that a client speaking plain HTTP to the TLS port
+// gets net/http's 400 response, and that the observer sees net/http's reason.
+func TestPlainHTTPGets400(t *testing.T) {
+	errCh := make(chan error, 1)
+	l := newTestListener(t, &tls.Config{Certificates: []tls.Certificate{testCert(t)}},
+		WithObserver(func(reason string, _ net.Addr, _ tls.ConnectionState, err error) {
+			if reason == ReasonHandshakeError {
+				errCh <- err
+			}
+		}),
+	)
+
+	c, err := net.Dial("tcp", l.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+
+	// Only the 5 bytes that crypto/tls reads as a record header: unread request
+	// bytes would make the server's close send a RST, which can drop the
+	// response before this test reads it.
+	_, err = io.WriteString(c, "GET /")
+	require.NoError(t, err)
+
+	resp, err := io.ReadAll(c)
+	require.NoError(t, err)
+	assert.Equal(t, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n", string(resp))
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, errPlainHTTP)
+	case <-time.After(5 * time.Second):
+		t.Fatal("observer saw no handshake error")
+	}
+}
+
 func TestAcceptAfterClose(t *testing.T) {
 	cfg := &tls.Config{Certificates: []tls.Certificate{testCert(t)}}
 	l := newTestListener(t, cfg)
@@ -811,28 +871,40 @@ func TestFatalAcceptErrorStopsListener(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
-// TestTransientAcceptErrorKeepsAccepting verifies fd-exhaustion errors are
-// forwarded to the caller (like a stock net.Listener, so net/http backs off and
-// retries) without stopping the accept loop, which keeps serving the next
-// Accept until a terminal error tears it down.
+// TestTransientAcceptErrorKeepsAccepting verifies that every error
+// http.Server.Serve retries is forwarded to the caller (like a stock
+// net.Listener, so net/http backs off and retries) without stopping the accept
+// loop, which keeps serving the next Accept until a terminal error tears it
+// down.
 func TestTransientAcceptErrorKeepsAccepting(t *testing.T) {
-	fatal := errors.New("permanent")
-	inner := &scriptedListener{
-		addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
-		errs: []error{syscall.EMFILE, fatal},
+	for _, tc := range []struct {
+		name      string
+		transient error
+	}{
+		{"emfile", syscall.EMFILE},
+		// The shape Linux delivers: net wraps the accept4 errno.
+		{"wrapped-etimedout", &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.ETIMEDOUT)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fatal := errors.New("permanent")
+			inner := &scriptedListener{
+				addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)},
+				errs: []error{tc.transient, fatal},
+			}
+
+			l := NewListener(inner, &tls.Config{Certificates: []tls.Certificate{testCert(t)}})
+			t.Cleanup(func() { _ = l.Close() })
+
+			_, err := l.Accept()
+			require.ErrorIs(t, err, tc.transient) // transient error surfaced, not swallowed
+
+			_, err = l.Accept()
+			require.ErrorIs(t, err, fatal) // loop kept going and surfaced the next error
+
+			_, err = l.Accept()
+			require.ErrorIs(t, err, net.ErrClosed) // terminal error tore the listener down
+		})
 	}
-
-	l := NewListener(inner, &tls.Config{Certificates: []tls.Certificate{testCert(t)}})
-	t.Cleanup(func() { _ = l.Close() })
-
-	_, err := l.Accept()
-	require.ErrorIs(t, err, syscall.EMFILE) // transient error surfaced, not swallowed
-
-	_, err = l.Accept()
-	require.ErrorIs(t, err, fatal) // loop kept going and surfaced the next error
-
-	_, err = l.Accept()
-	require.ErrorIs(t, err, net.ErrClosed) // terminal error tore the listener down
 }
 
 // --- helpers ---

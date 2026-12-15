@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime/debug"
 	"sync"
@@ -47,6 +48,15 @@ const (
 type offloadKeys struct {
 	tx, rx             []byte
 	txSecret, rxSecret []byte
+}
+
+// wipe zeroes the key material. setupConn calls it when the kernel holds the
+// keys, or when the connection falls back.
+func (k *offloadKeys) wipe() {
+	clear(k.tx)
+	clear(k.rx)
+	clear(k.txSecret)
+	clear(k.rxSecret)
 }
 
 // Conn is implemented by connections returned from Accept when kTLS offload
@@ -280,11 +290,13 @@ func (l *Listener) acceptLoop() {
 				return
 			}
 
-			// Serve keeps draining errc only while it retries (EMFILE/ENFILE);
-			// on anything else it returns, so we must stop too or the next send
-			// leaks this goroutine and ticketRotationLoop. EINTR/ECONNABORTED/
-			// EAGAIN never reach us: poll.FD.Accept retries them.
-			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			// Serve keeps draining errc only while it retries; on anything else
+			// it returns, so we must stop too or the next send leaks this
+			// goroutine and ticketRotationLoop. Use the check Serve uses, so the
+			// two cannot disagree: on an error that Serve retries (EMFILE, or a
+			// wrapped ETIMEDOUT from accept4) a closed listener made Serve
+			// return net.ErrClosed instead of retrying.
+			if ne, ok := err.(net.Error); ok && ne.Temporary() { //nolint:errorlint,staticcheck // same check as http.Server.Serve
 				continue
 			}
 
@@ -343,12 +355,14 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 	cfg := l.cfg.Clone()
 	cfg.KeyLogWriter = sniffer
+	defer sniffer.wipe()
 
 	// Resumed TLS 1.2 logs no CLIENT_RANDOM: WrapSession stashes the master in the
 	// ticket's Extra field, UnwrapSession reads it back. recoveredMaster is
 	// written in UnwrapSession and read by WrapSession and prepareKeys, all on
 	// this goroutine, so no locking.
 	var recoveredMaster []byte
+	defer func() { clear(recoveredMaster); recoveredMaster = nil }()
 	if l.manageTickets {
 		cfg.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
 			// The key log wins: it is only written on a full handshake, where a
@@ -384,6 +398,7 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 	tlsConn := tls.Server(framed, cfg)
 	if err := tlsConn.Handshake(); err != nil {
+		err = answerPlainHTTP(raw, err)
 		l.observe(ReasonHandshakeError, raw.RemoteAddr(), tls.ConnectionState{}, err)
 
 		return nil, err
@@ -399,6 +414,7 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 		txSeq     uint64
 		keys      offloadKeys
 	)
+	defer keys.wipe() // pointer receiver: wipes the keys assigned below
 
 	if reason == "" {
 		var err error
@@ -440,6 +456,34 @@ func (l *Listener) setupConn(raw net.Conn) (net.Conn, error) {
 
 		return tlsConn, nil
 	}
+}
+
+// errPlainHTTP replaces the handshake error of a client that sent plain HTTP.
+// The text is the reason net/http logs for the same case, so log parsers that
+// match it keep working.
+var errPlainHTTP = errors.New("client sent an HTTP request to an HTTPS server")
+
+// answerPlainHTTP mirrors http.Server's TLS handshake path: a client that sent
+// plain HTTP to the TLS port gets a 400 response instead of a bare close.
+func answerPlainHTTP(raw net.Conn, err error) error {
+	var re tls.RecordHeaderError
+	if !errors.As(err, &re) || re.Conn == nil || !looksLikeHTTP(re.RecordHeader) {
+		return err
+	}
+
+	_, _ = io.WriteString(raw, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+
+	return errPlainHTTP
+}
+
+// looksLikeHTTP is net/http's tlsRecordHeaderLooksLikeHTTP.
+func looksLikeHTTP(hdr [5]byte) bool {
+	switch string(hdr[:]) {
+	case "GET /", "HEAD ", "POST ", "PUT /", "OPTIO":
+		return true
+	}
+
+	return false
 }
 
 // offloadDecision returns the empty string when the connection should be
@@ -492,8 +536,10 @@ func (l *Listener) offloadDecision(state tls.ConnectionState, framed *framedConn
 		// TLS 1.2 does not disguise record types: the client Finished is a
 		// handshake record, so no application-data record may have been
 		// consumed, and we must not have sent any (tickets go out in
-		// plaintext before the CipherSpec change).
-		if framed.rxApp != 0 || framed.wLast != nil {
+		// plaintext before the CipherSpec change). Each Finished must also be
+		// the only record of its side under the new keys, because both kernel
+		// sequences continue at 1.
+		if framed.rxApp != 0 || framed.wLast != nil || framed.rxAfterCCS != 1 || framed.wAfterCCS != 1 {
 			return ReasonFraming
 		}
 	}
@@ -567,9 +613,11 @@ func (l *Listener) prepareKeys(state tls.ConnectionState, framed *framedConn, sn
 		}
 
 		keyBlock, err := tls12KeyBlock(masterSecret, clientRandom, serverRandom, params)
+		clear(masterSecret) // UnwrapSession and WrapSession are done with it
 		if err != nil {
 			return offloadKeys{}, 0, err
 		}
+		defer clear(keyBlock)
 
 		// Confirm the derived server-write key against the real server
 		// Finished before the irreversible offload: if it does not decrypt at

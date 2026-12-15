@@ -121,6 +121,9 @@ func fetch(u *url.URL, maxChunk int, seed ...uint64) (result, error) {
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
 		NextProtos:         []string{"http/1.1"},
+		// A session cache makes the client offer psk_dhe_ke. Without one the
+		// server sends no TLS 1.3 ticket, and the connection stays in userspace.
+		ClientSessionCache: tls.NewLRUClientSessionCache(1),
 	})
 	if err := tc.Handshake(); err != nil {
 		return result{}, fmt.Errorf("handshake: %w", err)

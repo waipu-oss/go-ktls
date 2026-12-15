@@ -39,6 +39,18 @@ func (k *keyLogSniffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// wipe zeroes and drops the captured key log. On a fallback the *tls.Conn keeps
+// the per-connection config, and with it this sniffer, for the whole life of
+// the connection.
+func (k *keyLogSniffer) wipe() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	b := k.buf.Bytes()
+	clear(b[:cap(b)])
+	k.buf = bytes.Buffer{}
+}
+
 // snapshot returns the captured key log so far.
 func (k *keyLogSniffer) snapshot() string {
 	k.mu.Lock()

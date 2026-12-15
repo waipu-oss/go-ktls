@@ -56,7 +56,8 @@ type conn struct {
 	state tls.ConnectionState
 
 	// rxSecret/txSecret are the current TLS 1.3 application traffic secrets,
-	// advanced on key updates; nil for TLS 1.2 (no KeyUpdate). rxSecret is
+	// advanced on key updates; nil for TLS 1.2 (no KeyUpdate) and while
+	// keyUpdateSupported is false. rxSecret is
 	// guarded by the usual net.Conn contract of at most one concurrent Read;
 	// txSecret by wmu.
 	rxSecret []byte
@@ -68,6 +69,10 @@ type conn struct {
 	oob      [24]byte // >= unix.CmsgSpace(1)
 	ctrl     []byte
 	ctrlType byte
+
+	// rerr is the terminal read result (io.EOF after close_notify, or a fatal
+	// error). Every later Read returns it. Single-reader, like oob above.
+	rerr error
 
 	// recvFn is rc.Read's callback, bound once per conn so a recvmsg does not
 	// heap-allocate a fresh closure on every Read. rxBuf carries the per-call
@@ -106,7 +111,25 @@ type conn struct {
 //
 // Errors come from the raw socket layer (e.g. os.ErrDeadlineExceeded on read
 // deadlines) rather than wrapped in *net.OpError.
+//
+// A close_notify or a fatal error ends the read side: the kernel decrypts
+// whatever the peer sends after it, so Read returns the same result from then
+// on instead of reading on (RFC 8446 section 6). Deadline errors stay
+// retryable, because net/http aborts its background read with a deadline.
 func (c *conn) Read(b []byte) (int, error) {
+	if c.rerr != nil {
+		return 0, c.rerr
+	}
+
+	n, err := c.read(b)
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		c.rerr = err
+	}
+
+	return n, err
+}
+
+func (c *conn) read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -120,7 +143,7 @@ func (c *conn) Read(b []byte) (int, error) {
 		if err != nil {
 			// EKEYEXPIRED: the kernel paused RX after a peer KeyUpdate
 			// (kernel >= 6.14) until we provide the next RX key.
-			if c.rxSecret != nil && isEKEYEXPIRED(err) {
+			if c.state.Version == tls.VersionTLS13 && isEKEYEXPIRED(err) {
 				if !keyUpdateSupported {
 					return 0, errKeyUpdateDisabled
 				}

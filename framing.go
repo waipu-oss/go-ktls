@@ -45,6 +45,12 @@ type framedConn struct {
 	rBodyRem int
 	rxApp    int
 
+	// Records read after the peer's ChangeCipherSpec. In TLS 1.2 this must be
+	// exactly the client Finished: the kernel RX sequence continues at 1, but
+	// RFC 5246 lets a client split the Finished over several records.
+	rCCSSeen   bool
+	rxAfterCCS int
+
 	// TLS 1.2 ClientHello capture, mirroring the outbound ServerHello capture
 	// below: on a resumed handshake the key log carries no client random, so it
 	// is taken from the first inbound handshake record. Runs for every
@@ -77,6 +83,10 @@ type framedConn struct {
 	wCCSSeen     bool
 	wFinished    []byte
 	wFinishedCap bool
+
+	// Records written after our ChangeCipherSpec. In TLS 1.2 this must be
+	// exactly the server Finished, so the kernel TX sequence continues at 1.
+	wAfterCCS int
 }
 
 // serverHelloPrefixLen covers HandshakeType(1) + length(3) + legacy_version(2) + random(32).
@@ -161,6 +171,11 @@ func (f *framedConn) consumeRead(data []byte) {
 		// Full header: type(1) + version(2) + length(2).
 		f.rHdrN = 0
 		f.rBodyRem = int(f.rHdr[3])<<8 | int(f.rHdr[4])
+		if f.rCCSSeen {
+			f.rxAfterCCS++
+		} else if f.rHdr[0] == recordTypeChangeCipherSpec {
+			f.rCCSSeen = true
+		}
 		// The first inbound handshake record carries the ClientHello.
 		if f.rHdr[0] == recordTypeHandshake && !f.rHelloSeen {
 			f.rHelloSeen = true
@@ -213,6 +228,9 @@ func (f *framedConn) consumeWrite(data []byte) {
 
 		f.wHdrN = 0
 		f.wBodyRem = int(f.wHdr[3])<<8 | int(f.wHdr[4])
+		if f.wCCSSeen {
+			f.wAfterCCS++
+		}
 
 		switch f.wHdr[0] {
 		case recordTypeApplicationData:

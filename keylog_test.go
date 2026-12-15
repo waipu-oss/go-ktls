@@ -91,3 +91,17 @@ func TestKeyLogSnifferChainError(t *testing.T) {
 	_, err := sniffer.Write([]byte("x\n"))
 	require.Error(t, err, "user key log writer errors must propagate, matching crypto/tls semantics")
 }
+
+func TestKeyLogSnifferWipe(t *testing.T) {
+	k := &keyLogSniffer{}
+	_, err := k.Write([]byte("CLIENT_RANDOM 00 0102\n"))
+	require.NoError(t, err)
+
+	captured := k.buf.Bytes()
+	captured = captured[:cap(captured)]
+
+	k.wipe()
+
+	assert.Empty(t, k.snapshot())
+	assert.Equal(t, make([]byte, len(captured)), captured, "the old buffer must be zeroed")
+}

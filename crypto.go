@@ -84,6 +84,8 @@ func buildCryptoInfo(secret []byte, cipherSuiteID uint16, recSeq uint64) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key)
+	defer clear(iv)
 
 	buf := make([]byte, params.infoSize)
 	off := 0
@@ -159,7 +161,10 @@ func computeTXSeq(lastRecord, txSecret []byte, cipherSuiteID uint16) (uint64, er
 		return 0, err
 	}
 
+	defer clear(iv)
+
 	aead, err := aeadForSuite(cipherSuiteID, key)
+	clear(key) // the AEAD keeps its own expanded copy
 	if err != nil {
 		return 0, err
 	}
